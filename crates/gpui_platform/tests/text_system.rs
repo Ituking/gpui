@@ -690,6 +690,18 @@ fn layout_line_with_separators_at_line_edges() -> Result<()> {
     Ok(())
 }
 
+/// Text systems differ in whether they draw text no font run covers, but none may panic, even
+/// before any font has been requested.
+#[test]
+fn layout_line_without_font_runs() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    for text in ["", "abc", "ab\u{001c}cd"] {
+        let layout = text_system.layout_line(text, px(14.), &[]);
+        assert_eq!(layout.len, text.len(), "{text:?}");
+    }
+    Ok(())
+}
+
 /// Glyph indices must stay absolute and positions ordered across paragraph boundaries, otherwise
 /// cursor placement and hit testing desync. Uses single-direction text so visual order matches
 /// logical order.

@@ -1172,6 +1172,15 @@ impl CosmicTextSystemState {
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> LineLayout {
+        // Without a run there may be no loaded font for the glyphs to refer to.
+        if font_runs.is_empty() {
+            return LineLayout {
+                font_size,
+                len: text.len(),
+                ..Default::default()
+            };
+        }
+
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
         let mut max_ascent = 0.0f32;
@@ -2453,5 +2462,18 @@ mod tests {
         let covers = |_: FontId, _: char| true;
         let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
         assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn text_without_font_runs_has_no_glyphs() -> Result<()> {
+        // No font has been requested yet, so there is no font to fall back to either.
+        let text_system = text_system()?;
+        for text in ["abc", "ab\ncd"] {
+            let layout = text_system.layout_line(text, gpui::px(14.), &[]);
+            assert_eq!(layout.len, text.len(), "{text:?}");
+            assert!(layout.runs.is_empty(), "{text:?}");
+            assert_eq!(layout.width, Pixels::ZERO, "{text:?}");
+        }
+        Ok(())
     }
 }
