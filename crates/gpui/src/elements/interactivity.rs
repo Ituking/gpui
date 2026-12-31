@@ -2713,13 +2713,16 @@ impl Interactivity {
                             return;
                         }
 
-                        let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                        if let Some(mouse_down) = pending_mouse_down.clone()
+                        let mouse_down = pending_mouse_down.borrow().clone();
+                        if let Some(mouse_down) = mouse_down
                             && !cx.has_active_drag()
                             && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
                             && let Some(listener) = drag_listener.take()
                             && mouse_down.button == MouseButton::Left
                         {
+                            // Before the constructor runs, as it may draw the window or
+                            // dispatch events.
+                            pending_mouse_down.take();
                             *clicked_state.borrow_mut() = ElementClickedState::default();
                             let cursor_offset = event.position - origin;
                             let drag = (listener.render)(
@@ -2743,7 +2746,6 @@ impl Interactivity {
                                 cursor_style: drag_cursor_style,
                                 external_payload_source,
                             });
-                            pending_mouse_down.take();
                             window.refresh();
                             cx.stop_propagation();
                         }
@@ -5046,6 +5048,37 @@ mod tests {
             assert_eq!(column.handle.offset().y, -distance);
             column.origin = point(px(7.), px(31.));
         }
+    }
+
+    #[gpui::test]
+    fn drag_constructor_can_draw_the_window(cx: &mut TestAppContext) {
+        struct DraggedItem;
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("source")
+                    .size(px(20.))
+                    .on_hover(|_, _, _| {})
+                    .on_drag(DraggedItem, |_, _, window, cx| {
+                        window.refresh();
+                        window.draw(cx);
+                        cx.new(|_| crate::Empty)
+                    })
+            }
+        }
+
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
+        let left = crate::MouseButton::Left;
+        cx.simulate_mouse_down(point(px(5.), px(5.)), left, Modifiers::none());
+        cx.simulate_mouse_move(point(px(15.), px(15.)), left, Modifiers::none());
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+
+        cx.simulate_mouse_up(point(px(15.), px(15.)), left, Modifiers::none());
+        cx.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
     }
 
     #[gpui::test]
