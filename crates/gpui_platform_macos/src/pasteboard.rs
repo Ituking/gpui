@@ -2,7 +2,7 @@ use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use objc2::{class, msg_send, rc::Retained};
+use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 #[expect(
     deprecated,
     reason = "Preserve the existing file-copy pasteboard format"
@@ -65,7 +65,7 @@ impl Pasteboard {
         &self,
         image_preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
-        // SAFETY: The property list and its elements are checked before using their typed APIs.
+        // SAFETY: AppKit provides a process-lifetime type constant.
         unsafe {
             // Check for file paths first
             #[expect(
@@ -73,32 +73,19 @@ impl Pasteboard {
                 reason = "Preserve the existing file-copy pasteboard format"
             )]
             let filenames = self.inner.propertyListForType(NSFilenamesPboardType);
-            if let Some(filenames) = filenames
-                .as_ref()
-                .and_then(|filenames| filenames.downcast_ref::<NSArray>())
+            if let Some(paths) = filenames
+                .as_deref()
+                .and_then(external_paths_from_property_list)
             {
-                let mut paths = SmallVec::new();
-                for file in filenames {
-                    if let Some(file) = file.downcast_ref::<NSString>() {
-                        let path = file.UTF8String();
-                        if path.is_null() {
-                            continue;
-                        }
-                        let path = CStr::from_ptr(path).to_string_lossy().into_owned();
-                        paths.push(PathBuf::from(path));
-                    }
-                }
-                if !paths.is_empty() {
-                    let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths))];
+                let mut entries = vec![ClipboardEntry::ExternalPaths(paths)];
 
-                    // Also include the string representation so text editors can
-                    // paste the path as text.
-                    if let Some(string_item) = self.read_string_from_pasteboard() {
-                        entries.push(string_item);
-                    }
-
-                    return Some(ClipboardItem { entries });
+                // Also include the string representation so text editors can
+                // paste the path as text.
+                if let Some(string_item) = self.read_string_from_pasteboard() {
+                    entries.push(string_item);
                 }
+
+                return Some(ClipboardItem { entries });
             }
 
             // Next, check for a plain string.
@@ -244,6 +231,27 @@ impl Pasteboard {
 
         self.inner.setData_forType(Some(&bytes), &kind);
     }
+}
+
+/// Decodes the property list of `NSFilenamesPboardType`. The application that put it on the
+/// pasteboard chose its contents, so anything but a string in an array is skipped.
+pub(crate) fn external_paths_from_property_list(
+    property_list: &AnyObject,
+) -> Option<ExternalPaths> {
+    let mut paths = SmallVec::new();
+    for file in property_list.downcast_ref::<NSArray>()? {
+        let Some(file) = file.downcast_ref::<NSString>() else {
+            continue;
+        };
+        let path = file.UTF8String();
+        if path.is_null() {
+            continue;
+        }
+        // SAFETY: The string is not null, and `file` keeps it alive until it is copied.
+        let path = unsafe { CStr::from_ptr(path) };
+        paths.push(PathBuf::from(path.to_string_lossy().into_owned()));
+    }
+    (!paths.is_empty()).then_some(ExternalPaths(paths))
 }
 
 fn image_format_for_type(kind: &NSString) -> Option<ImageFormat> {

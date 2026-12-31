@@ -4,7 +4,9 @@ use crate::{
     drawable_request::{Acquired, DrawableRequest},
     events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
-    main_thread_marker, ns_string, renderer,
+    main_thread_marker, ns_string,
+    pasteboard::external_paths_from_property_list,
+    renderer,
 };
 use anyhow::Result;
 use block2::RcBlock;
@@ -58,14 +60,12 @@ use objc2_foundation::{
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
 use raw_window_handle as rwh;
-use smallvec::SmallVec;
 use std::{
     cell::Cell,
     ffi::{CStr, CString, c_void},
     mem,
     ops::Range,
     os::unix::ffi::OsStrExt,
-    path::PathBuf,
     ptr::{self, NonNull},
     rc::{Rc, Weak},
     sync::{
@@ -4299,7 +4299,6 @@ extern "C" fn perform_drag_operation(
 }
 
 fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPaths> {
-    let mut paths = SmallVec::new();
     let pasteboard: *mut AnyObject = unsafe { msg_send![dragging_info, draggingPasteboard] };
     if pasteboard.is_null() {
         return None;
@@ -4308,13 +4307,11 @@ fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPa
         deprecated,
         reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
     )]
-    let filenames: *mut NSArray<NSString> =
+    let filenames: *mut AnyObject =
         unsafe { msg_send![pasteboard, propertyListForType: NSFilenamesPboardType] };
-    let filenames = unsafe { filenames.as_ref() }?;
-    for file in filenames {
-        paths.push(PathBuf::from(file.to_string()))
-    }
-    Some(ExternalPaths(paths))
+    // SAFETY: `propertyListForType:` returns null or an autoreleased object, which outlives this
+    // function.
+    external_paths_from_property_list(unsafe { filenames.as_ref() }?)
 }
 
 extern "C" fn conclude_drag_operation(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4672,7 +4669,64 @@ fn ns_rect_from_bounds(bounds: Bounds<Pixels>, screen_frame: NSRect) -> NSRect {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use objc2::{DefinedClass as _, define_class, runtime::NSObject};
+    use objc2_foundation::{NSDictionary, NSNumber};
+
     use super::*;
+
+    define_class!(
+        /// Stands in for both the dragging info and its pasteboard. A real pasteboard raises an
+        /// exception in the process that writes a malformed file list.
+        // SAFETY: NSObject has no subclassing requirements, and this class doesn't implement Drop.
+        #[unsafe(super(NSObject))]
+        #[ivars = Retained<AnyObject>]
+        struct TestDraggingInfo;
+
+        impl TestDraggingInfo {
+            #[unsafe(method(draggingPasteboard))]
+            fn dragging_pasteboard(&self) -> *const Self {
+                self
+            }
+
+            #[unsafe(method(propertyListForType:))]
+            fn property_list_for_type(&self, _: &NSString) -> *const AnyObject {
+                Retained::as_ptr(self.ivars())
+            }
+        }
+    );
+
+    #[test]
+    fn dragged_paths_ignore_values_that_are_not_strings() {
+        fn dragged_paths(property_list: &AnyObject) -> Option<ExternalPaths> {
+            let info = TestDraggingInfo::alloc().set_ivars(property_list.retain());
+            // SAFETY: `init` is the designated initializer of NSObject.
+            let info: Retained<TestDraggingInfo> = unsafe { msg_send![super(info), init] };
+            external_paths_from_event(Retained::as_ptr(&info).cast_mut().cast())
+        }
+
+        let path = NSString::from_str("/資料/one file.txt");
+        let number = NSNumber::new_i32(7);
+        let expected = Some(ExternalPaths(
+            [PathBuf::from("/資料/one file.txt")].into_iter().collect(),
+        ));
+
+        assert_eq!(dragged_paths(&NSArray::from_slice(&[&*path])), expected);
+        assert_eq!(
+            dragged_paths(&NSArray::<AnyObject>::from_slice(&[&*number, &*path])),
+            expected
+        );
+        assert_eq!(
+            dragged_paths(&NSArray::<AnyObject>::from_slice(&[&*number])),
+            None
+        );
+        assert_eq!(
+            dragged_paths(&NSDictionary::from_slices(&[&*path], &[&*number])),
+            None
+        );
+        assert_eq!(dragged_paths(&number), None);
+    }
 
     #[test]
     fn ime_key_routing_queries_option_keys_only_outside_composition() {
