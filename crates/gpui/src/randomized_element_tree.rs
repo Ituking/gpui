@@ -1133,6 +1133,10 @@ impl RandomizedElementTree {
     /// element's state is lost but its layout and paint are as before.
     pub fn churn_element_ids(&mut self, cx: &mut Context<Self>) {
         self.snapshot.borrow_mut().render_options.id_generation += 1;
+        // Cached views don't render again with their parent.
+        for entity in self.entities.borrow().values() {
+            entity.update(cx, |_, cx| cx.notify());
+        }
         cx.notify();
     }
 
@@ -4544,5 +4548,35 @@ mod tests {
             SceneSnapshot::from_window(window)
         })
         .expect("randomized element tree window should remain open while drawing")
+    }
+
+    #[gpui::test]
+    fn churning_ids_renders_every_entity(cx: &mut TestAppContext) {
+        for cached in [false, true] {
+            let config = RandomizedElementTreeConfig::new(0, 64)
+                .with_entity_density(0.5)
+                .with_cached_views(cached);
+            let window = cx.open_window(WINDOW_SIZE, move |_, cx| {
+                RandomizedElementTree::new_with_config(config, cx)
+            });
+            let root = window.root(cx).unwrap();
+            let window = AnyWindowHandle::from(window);
+            draw_window(window, cx);
+
+            let entities = root.read_with(cx, |tree, _| tree.entities.borrow().len());
+            assert!(entities > 0);
+            root.update(cx, |tree, cx| {
+                tree.reset_work_counters();
+                tree.churn_element_ids(cx);
+            });
+            draw_window(window, cx);
+
+            let rendered = root.read_with(cx, |tree, _| {
+                let counters = tree.work_counters();
+                let ids = counters.rendered_entity_ids().iter().copied();
+                ids.collect::<BTreeSet<_>>().len()
+            });
+            assert_eq!(rendered, entities, "cached views: {cached}");
+        }
     }
 }
