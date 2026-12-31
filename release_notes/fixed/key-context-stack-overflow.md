@@ -1,0 +1,1 @@
+gpui: Parsing a very long key context, or a key binding context with very many operators or nested parentheses, no longer overflows the stack. Key binding contexts may use up to 128 operators and parentheses.

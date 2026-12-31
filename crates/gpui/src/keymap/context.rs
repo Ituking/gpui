@@ -64,40 +64,30 @@ impl KeyContext {
     /// - separated by whitespace, such as `StatusBar mode = visible`
     pub fn parse(source: &str) -> Result<Self> {
         let mut context = Self::default();
-        let source = skip_whitespace(source);
-        Self::parse_expr(source, &mut context)?;
-        Ok(context)
-    }
-
-    fn parse_expr(mut source: &str, context: &mut Self) -> Result<()> {
-        if source.is_empty() {
-            return Ok(());
-        }
-
-        let key = source
-            .chars()
-            .take_while(|c| is_identifier_char(*c))
-            .collect::<String>();
-        // Without a key nothing is consumed, and the rest would be parsed again forever.
-        if key.is_empty()
-            && let Some(next) = source.chars().next()
-        {
-            anyhow::bail!("unexpected character '{next:?}'");
-        }
-        source = skip_whitespace(&source[key.len()..]);
-        if let Some(suffix) = source.strip_prefix('=') {
-            source = skip_whitespace(suffix);
-            let value = source
+        let mut source = skip_whitespace(source);
+        while let Some(next) = source.chars().next() {
+            let key = source
                 .chars()
                 .take_while(|c| is_identifier_char(*c))
                 .collect::<String>();
-            source = skip_whitespace(&source[value.len()..]);
-            context.set(key, value);
-        } else {
-            context.add(key);
+            // Without a key nothing is consumed, and the rest would be parsed again forever.
+            if key.is_empty() {
+                anyhow::bail!("unexpected character '{next:?}'");
+            }
+            source = skip_whitespace(&source[key.len()..]);
+            if let Some(suffix) = source.strip_prefix('=') {
+                source = skip_whitespace(suffix);
+                let value = source
+                    .chars()
+                    .take_while(|c| is_identifier_char(*c))
+                    .collect::<String>();
+                source = skip_whitespace(&source[value.len()..]);
+                context.set(key, value);
+            } else {
+                context.add(key);
+            }
         }
-
-        Self::parse_expr(source, context)
+        Ok(context)
     }
 
     /// Check if this context is empty.
@@ -264,9 +254,12 @@ impl KeyBindingContextPredicate {
     ///
     /// `>` binds less tightly than the other operators, so `A && B > C || D` means
     /// `(A && B) > (C || D)`.
+    ///
+    /// Fails if there are more than 128 operators and opening parentheses in total.
     pub fn parse(source: &str) -> Result<Self> {
         let source = skip_whitespace(source);
-        let (predicate, rest) = Self::parse_expr(source, 0)?;
+        let mut remaining_operators = MAX_PREDICATE_OPERATORS;
+        let (predicate, rest) = Self::parse_expr(source, 0, &mut remaining_operators)?;
         if let Some(next) = rest.chars().next() {
             anyhow::bail!("unexpected character '{next:?}'");
         } else {
@@ -375,13 +368,17 @@ impl KeyBindingContextPredicate {
         }
     }
 
-    fn parse_expr(mut source: &str, min_precedence: u32) -> anyhow::Result<(Self, &str)> {
+    fn parse_expr<'a>(
+        mut source: &'a str,
+        min_precedence: u32,
+        remaining_operators: &mut usize,
+    ) -> anyhow::Result<(Self, &'a str)> {
         type Op = fn(
             KeyBindingContextPredicate,
             KeyBindingContextPredicate,
         ) -> Result<KeyBindingContextPredicate>;
 
-        let (mut predicate, rest) = Self::parse_primary(source)?;
+        let (mut predicate, rest) = Self::parse_primary(source, remaining_operators)?;
         source = rest;
 
         'parse: loop {
@@ -393,8 +390,10 @@ impl KeyBindingContextPredicate {
                 ("!=", PRECEDENCE_EQ, Self::new_neq as Op),
             ] {
                 if source.starts_with(operator) && precedence >= min_precedence {
+                    Self::count_operator(remaining_operators)?;
                     source = skip_whitespace(&source[operator.len()..]);
-                    let (right, rest) = Self::parse_expr(source, precedence + 1)?;
+                    let (right, rest) =
+                        Self::parse_expr(source, precedence + 1, remaining_operators)?;
                     predicate = constructor(predicate, right)?;
                     source = rest;
                     continue 'parse;
@@ -406,19 +405,32 @@ impl KeyBindingContextPredicate {
         Ok((predicate, source))
     }
 
-    fn parse_primary(mut source: &str) -> anyhow::Result<(Self, &str)> {
+    fn count_operator(remaining: &mut usize) -> Result<()> {
+        *remaining = remaining.checked_sub(1).with_context(|| {
+            format!("more than {MAX_PREDICATE_OPERATORS} operators and parentheses")
+        })?;
+        Ok(())
+    }
+
+    fn parse_primary<'a>(
+        mut source: &'a str,
+        remaining_operators: &mut usize,
+    ) -> anyhow::Result<(Self, &'a str)> {
         let next = source.chars().next().context("unexpected end")?;
         match next {
             '(' => {
+                Self::count_operator(remaining_operators)?;
                 source = skip_whitespace(&source[1..]);
-                let (predicate, rest) = Self::parse_expr(source, 0)?;
+                let (predicate, rest) = Self::parse_expr(source, 0, remaining_operators)?;
                 let stripped = rest.strip_prefix(')').context("expected a ')'")?;
                 source = skip_whitespace(stripped);
                 Ok((predicate, source))
             }
             '!' => {
+                Self::count_operator(remaining_operators)?;
                 let source = skip_whitespace(&source[1..]);
-                let (predicate, source) = Self::parse_expr(source, PRECEDENCE_NOT)?;
+                let (predicate, source) =
+                    Self::parse_expr(source, PRECEDENCE_NOT, remaining_operators)?;
                 Ok((KeyBindingContextPredicate::Not(Box::new(predicate)), source))
             }
             _ if is_identifier_char(next) => {
@@ -521,6 +533,10 @@ enum LogicalOperator {
     Or,
 }
 
+/// Parsing, evaluating and dropping a predicate recurse into it, so its size must not depend on
+/// the input alone. This bounds the total, and with it the depth.
+const MAX_PREDICATE_OPERATORS: usize = 128;
+
 const PRECEDENCE_CHILD: u32 = 1;
 const PRECEDENCE_OR: u32 = 2;
 const PRECEDENCE_AND: u32 = 3;
@@ -586,6 +602,37 @@ mod tests {
             KeyBindingContextPredicate::parse("_1a").unwrap(),
             Identifier("_1a".into())
         );
+    }
+
+    #[test]
+    fn test_parse_long_context() {
+        let context = KeyContext::parse(&"a b=c ".repeat(100_000)).unwrap();
+        assert!(context.contains("a"));
+        assert_eq!(context.get("b"), Some(&"c".into()));
+    }
+
+    #[test]
+    fn test_parse_limits_operators() {
+        let nested = |count| format!("{}a{}", "(".repeat(count), ")".repeat(count));
+        let negated = |count| format!("{}a", "!".repeat(count));
+        let parse = |source: &str| KeyBindingContextPredicate::parse(source);
+
+        assert!(parse(&nested(MAX_PREDICATE_OPERATORS)).is_ok());
+        assert!(parse(&negated(MAX_PREDICATE_OPERATORS)).is_ok());
+        for count in [MAX_PREDICATE_OPERATORS + 1, 200_000] {
+            assert!(parse(&nested(count)).is_err());
+            assert!(parse(&negated(count)).is_err());
+        }
+
+        // The parser loops over these, but dropping the nested predicate would recurse.
+        for operator in ["&&", "||", ">"] {
+            let joined = |count| format!("a{}", format!(" {operator} a").repeat(count));
+            let predicate = parse(&joined(MAX_PREDICATE_OPERATORS)).unwrap();
+            assert_eq!(predicate.to_string(), joined(MAX_PREDICATE_OPERATORS));
+            for count in [MAX_PREDICATE_OPERATORS + 1, 200_000] {
+                assert!(parse(&joined(count)).is_err());
+            }
+        }
     }
 
     #[test]
