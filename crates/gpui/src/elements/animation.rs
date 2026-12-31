@@ -121,9 +121,10 @@ impl Animation {
             delta %= 1.0;
         }
         let next = match self.max_fps {
-            Some(fps) if fps.is_finite() && fps > 0.0 => {
-                NextFrame::At(now + Duration::from_secs_f32(1.0 / fps))
-            }
+            Some(fps) if fps.is_finite() && fps > 0.0 => Duration::try_from_secs_f32(1.0 / fps)
+                .ok()
+                .and_then(|interval| now.checked_add(interval))
+                .map_or(NextFrame::Never, NextFrame::At),
             _ => NextFrame::Immediate,
         };
         (delta, next)
@@ -134,6 +135,8 @@ enum NextFrame {
     Done,
     Immediate,
     At(Instant),
+    /// Not finished, but the next frame is too far away for the clock.
+    Never,
 }
 
 /// An extension trait for adding the animation wrapper to both Elements and Components
@@ -504,7 +507,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                     state.wake = None;
                     window.request_animation_frame();
                 }
-                NextFrame::Done => {}
+                NextFrame::Done | NextFrame::Never => {}
                 NextFrame::Immediate => window.request_animation_frame(),
                 NextFrame::At(deadline) => state.render_at(deadline, window, cx),
             }
@@ -946,6 +949,19 @@ mod tests {
         cx.advance_clock(Duration::from_millis(105));
         cx.run_frame();
         assert_deltas_approx_eq(&[0.0, 0.105, 0.21]);
+    }
+
+    #[gpui::test]
+    fn test_caps_too_low_for_the_clock_never_schedule_a_render(cx: &mut TestAppContext) {
+        // One interval overflows `Instant`, one overflows `Duration` and one is infinite.
+        for max_fps in [1e-19, 1e-20, f32::from_bits(1)] {
+            let capped = one_second().repeat().with_max_fps(max_fps);
+            let (deltas, window) = open_test_window_with_animations(cx, vec![capped]);
+            assert_eq!(simulate_next_frame(&window, cx), 0);
+            cx.advance_clock(Duration::from_secs(60 * 60));
+            cx.run_frame();
+            assert_eq!(*deltas.borrow(), [0.0], "max_fps: {max_fps}");
+        }
     }
 
     #[gpui::test]

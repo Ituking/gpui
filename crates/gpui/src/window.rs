@@ -1347,7 +1347,10 @@ impl FramePacer {
         if let Some(interval) = minimum_interval
             && let Some(last_frame) = self.last_frame
         {
-            let deadline = last_frame + interval;
+            // An interval too long for the clock never ends.
+            let Some(deadline) = last_frame.checked_add(interval) else {
+                return true;
+            };
             if now + FRAME_INTERVAL_TOLERANCE < deadline {
                 return true;
             }
@@ -9810,6 +9813,20 @@ mod tests {
             assert!(!pacer.should_defer(start, Some(interval)));
             assert!(pacer.should_defer(start + elapsed / 2, Some(interval)));
             assert!(!pacer.should_defer(start + elapsed, Some(interval)));
+        }
+    }
+
+    #[test]
+    fn frame_throttle_defers_intervals_too_long_for_the_clock() {
+        let start = super::Instant::now();
+        // One interval overflows `Instant` and one overflows `Duration`.
+        for max_fps in [1e-19, 1e-20] {
+            let interval = crate::TimedTransformation::new(Duration::from_secs(1))
+                .with_max_fps(max_fps)
+                .min_frame_interval();
+            let mut pacer = super::FramePacer::default();
+            assert!(!pacer.should_defer(start, interval));
+            assert!(pacer.should_defer(start + Duration::from_secs(60 * 60), interval));
         }
     }
 
