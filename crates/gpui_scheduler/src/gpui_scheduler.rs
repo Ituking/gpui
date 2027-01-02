@@ -1,4 +1,8 @@
-#![doc = include_str!("../README.md")]
+// The README's example uses `TestRuntime`, so it only compiles with `test-support`.
+#![cfg_attr(
+    any(not(doctest), feature = "test-support"),
+    doc = include_str!("../README.md")
+)]
 #![deny(clippy::missing_safety_doc, clippy::undocumented_unsafe_blocks)]
 
 mod clock;
@@ -138,6 +142,7 @@ impl SpawnTime {
 #[derive(Clone, Copy, Debug)]
 pub struct RunnableMeta {
     location: &'static Location<'static>,
+    #[cfg(any(test, feature = "spawn-time"))]
     spawned: SpawnTime,
     #[cfg(any(test, feature = "task-inspection"))]
     id: TaskId,
@@ -148,6 +153,7 @@ impl RunnableMeta {
     pub(crate) fn here() -> Self {
         Self {
             location: Location::caller(),
+            #[cfg(any(test, feature = "spawn-time"))]
             spawned: SpawnTime::new(Instant::now()),
             #[cfg(any(test, feature = "task-inspection"))]
             id: TaskId::next(),
@@ -160,6 +166,7 @@ impl RunnableMeta {
     }
 
     /// The moment the task was spawned.
+    #[cfg(any(test, feature = "spawn-time"))]
     pub const fn spawned(&self) -> SpawnTime {
         self.spawned
     }
